@@ -18,7 +18,11 @@ function gridLines(max: number, fmt: (v: number) => string) {
 export function BarChart({ labels, series }: { labels: string[]; series: Series[] }) {
   const iw = BOX.W - BOX.l - BOX.r, ih = BOX.H - BOX.t - BOX.b;
   const max = Math.max(0.5, ...series.flatMap((s) => s.data));
-  const n = labels.length, gw = iw / n, bw = Math.min(14, (gw - 6) / series.length);
+  // Each slot keeps ~20 % as the gap between groups; the bar gap shrinks with the bar.
+  // (The old fixed 6 px + 2 px gaps made bars negative-width — invisible — once a
+  // month's 30-31 slots held two series.)
+  const n = labels.length, gw = iw / n, bw = Math.min(14, (gw * 0.8) / series.length);
+  const barW = Math.max(0.8, bw - Math.min(2, bw * 0.25));
   const Y = (v: number) => BOX.t + ih - (v / max) * ih;
   const step = Math.ceil(n / 8);
   return (
@@ -29,7 +33,7 @@ export function BarChart({ labels, series }: { labels: string[]; series: Series[
         return series.map((sr, j) => {
           const v = sr.data[i] || 0;
           const x = cx - (series.length * bw) / 2 + j * bw;
-          return <rect key={`${i}-${j}`} x={x.toFixed(1)} y={Y(v).toFixed(1)} width={(bw - 2).toFixed(1)} height={(BOX.t + ih - Y(v)).toFixed(1)} rx="3" fill={sr.color} />;
+          return <rect key={`${i}-${j}`} x={x.toFixed(1)} y={Y(v).toFixed(1)} width={barW.toFixed(1)} height={(BOX.t + ih - Y(v)).toFixed(1)} rx="3" fill={sr.color} />;
         });
       })}
       {labels.map((lab, i) => (i % step === 0 ?
