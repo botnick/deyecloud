@@ -3,6 +3,7 @@
 // binding (configured by @cloudflare/vite-plugin).
 import { rememberGap, retryGap } from "./gaps";
 import { settleYesterday } from "./settle";
+import { checkLastMonth, monthDiff, type DayTotals } from "./monthCheck";
 import { Hono } from "hono";
 import { getLatest, getHistory, listStations, getStationMeta, dayRange, listDevices, deviceLatest, deviceMeasurePoints, loginStatus, getStationId, dayItem, isAuthHold, isAuthEnvelope, stationAlerts, type DeyeAlert, bkkDay, DeyeNonJsonError, type Env } from "./deye";
 import { sunInfo } from "./sun";
@@ -293,6 +294,9 @@ async function pollAndStore(env: Env) {
     // Yesterday's final totals (and its last samples) from Deye, hourly until they settle.
     await settleYesterday(env.DB, ts, async (d) => !!(await backfillRange(env, d, d, SELF_HEAL_MAX_DAYS)).detail?.[0]?.totals)
       .catch((e) => console.error("settle yesterday failed", e));
+    // Once a month: last month's stored day totals against Deye's month list.
+    await checkLastMonth(env.DB, ts, async (ym) => (await refreshMonthTotals(env, ym, true)).changes.length)
+      .catch((e) => console.error("month check failed", e));
   }
 
   // Full inverter telemetry — heavy JSON, captured ~every 15 min. Gate on elapsed
@@ -1438,6 +1442,53 @@ async function backfillRange(env: Env, from: string, to: string, maxDays = BACKF
     detail: report,
   };
 }
+
+// Re-read one month's day totals from Deye (one call) and, with write, store every day whose
+// D1 row is missing or differs (see monthCheck.ts). Peak power is kept. Throws when Deye fails.
+async function refreshMonthTotals(env: Env, ym: string, write: boolean) {
+  const [y, m] = ym.split("-").map(Number);
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const res = await getHistory(env, 2, `${ym}-01`, `${ym}-${p2(last)}`);
+  const err = deyeFailed(res);
+  if (err) throw new Error(`deye: ${err}`);
+  const deye: DayTotals[] = (res.stationDataItems || []).filter((x: any) => x && x.year != null).map((x: any) => ({
+    day: `${x.year}-${p2(x.month)}-${p2(x.day)}`, gen: x.generationValue ?? 0, use: x.consumptionValue ?? 0,
+    buy: x.purchaseValue ?? 0, sell: x.gridValue ?? 0, charge: x.chargeValue ?? 0, discharge: x.dischargeValue ?? 0,
+  })).filter((x: DayTotals) => x.day.startsWith(ym));
+  const { results } = await env.DB.prepare("SELECT day,gen,use,buy,sell,charge,discharge FROM daily WHERE day >= ? AND day <= ?")
+    .bind(`${ym}-01`, `${ym}-${p2(last)}`).all();
+  const d1 = results as unknown as DayTotals[];
+  const rows = monthDiff(deye, d1, bkkDay());
+  const before = new Map(d1.map((r) => [r.day, r]));
+  const changes = rows.map((r) => ({ day: r.day, before: before.get(r.day) || null, after: r }));
+  if (write && rows.length) {
+    const st = env.DB.prepare(
+      `INSERT INTO daily (day,gen,use,buy,sell,charge,discharge) VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(day) DO UPDATE SET gen=excluded.gen, use=excluded.use, buy=excluded.buy, sell=excluded.sell,
+         charge=excluded.charge, discharge=excluded.discharge`);
+    await env.DB.batch([
+      ...rows.map((r) => st.bind(r.day, r.gen, r.use, r.buy, r.sell, r.charge, r.discharge)),
+      env.DB.prepare("DELETE FROM meta WHERE k LIKE 'hist_v3_%' AND (k LIKE ? OR k LIKE ?)").bind(`%${ym}%`, `hist_v3_year_${ym.slice(0, 4)}%`),
+      env.DB.prepare("DELETE FROM meta WHERE k='totals_cache'"),
+    ]);
+  }
+  return { ym, deyeDays: deye.length, changes };
+}
+
+// Operator: compare a month's stored day totals with Deye and fix the differing days.
+//   POST /api/_refresh_month?month=YYYY-MM[&confirm=1]   (dry run without confirm)
+app.post("/api/_refresh_month", async (c) => {
+  const ym = c.req.query("month") || "";
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) return c.json({ ok: false, error: "month must be YYYY-MM" }, 400);
+  if (ym > bkkDay().slice(0, 7)) return c.json({ ok: false, error: "month is in the future" }, 400);
+  const write = c.req.query("confirm") === "1";
+  try {
+    return c.json({ ok: true, dryRun: !write, ...(await refreshMonthTotals(c.env, ym, write)) });
+  } catch (e: any) {
+    return c.json({ ok: false, error: String(e?.message || e) }, 502);
+  }
+});
 
 app.post("/api/_backfill", async (c) => {
   const env = c.env;
