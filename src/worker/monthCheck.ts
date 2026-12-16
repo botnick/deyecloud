@@ -58,12 +58,22 @@ export function monthDiff(deye: DayTotals[], d1: DayTotals[], today: string): Da
   });
 }
 
-// Days still unresolved after the check: stored all-zero rows Deye gives no real figures for (yet).
-// An empty Deye month while D1 has days for it counts as one gap.
-export function monthGaps(deye: DayTotals[], d1: DayTotals[], today: string): string[] {
+// Days still unresolved after the check: every day of the station's active span in this month
+// (from the first day either D1 or Deye knows, through the month's last day or yesterday) that has
+// no usable Deye item with real figures — absent, partial or all-zero — whatever D1 holds for it,
+// since a stored figure without Deye's word may be a stale live reading. An empty Deye month while
+// D1 has days for it is a gap for each of those days.
+export function monthGaps(deye: DayTotals[], d1: DayTotals[], today: string, ym: string): string[] {
   const real = new Set(deye.filter(nonZero).map((x) => x.day));
-  const gaps = d1.filter((r) => r.day < today && !nonZero(r) && !real.has(r.day)).map((r) => r.day);
-  if (!deye.length && d1.some((r) => r.day < today)) gaps.push("(empty month)");
+  const known = [...deye.map((x) => x.day), ...d1.map((r) => r.day)].filter((d) => d.startsWith(ym + "-") && d < today).sort();
+  if (!known.length) return [];
+  const [y, m] = ym.split("-").map(Number);
+  const gaps: string[] = [];
+  for (let t = Date.parse(known[0] + "T00:00:00Z"), end = Date.UTC(y, m, 0); t <= end; t += 86400000) {
+    const d = new Date(t).toISOString().slice(0, 10);
+    if (d >= today) break;
+    if (!real.has(d)) gaps.push(d);
+  }
   return gaps;
 }
 
@@ -83,7 +93,7 @@ export async function checkLastMonth(db: DB, now: number, fix: (ym: string) => P
   let res: { wrote: number; gaps: number } | null;
   try { res = await fix(ym); } catch { res = null; }
   const last = d.getUTCDate() >= MONTH_CHECK_UNTIL_DAY;
-  const done = !!res && (res.gaps === 0 || last);
+  const done = last || res?.gaps === 0;
   await db.prepare("INSERT INTO meta (k,v) VALUES ('month_check',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
     .bind(JSON.stringify({ ym, at: now, done } satisfies MonthCheckState)).run();
   if (!res) return last ? "failed (closed)" : "failed";

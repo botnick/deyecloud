@@ -97,16 +97,28 @@ describe("parseMonth (codex P1: partial or odd answers never overwrite good rows
   });
 });
 
-describe("monthGaps (codex P2: an unresolved zero day keeps the check open)", () => {
+describe("monthGaps (codex P2: any active day without Deye's real figures keeps the check open)", () => {
   const zero = row("2026-06-30", 0, 0, 0, 0, 0, 0);
+  const june = (n: number) => Array.from({ length: n }, (_, i) => row(`2026-06-${String(i + 1).padStart(2, "0")}`, 40));
   it("a stored all-zero day Deye has no real figures for is a gap; one Deye fills is not", () => {
-    expect(monthGaps([row("2026-06-29", 49)], [row("2026-06-29", 49), zero], "2026-12-16")).toEqual(["2026-06-30"]);
-    expect(monthGaps([{ ...zero }], [zero], "2026-12-16")).toEqual(["2026-06-30"]);
-    expect(monthGaps([row("2026-06-30", 30.4)], [zero], "2026-12-16")).toEqual([]);
+    expect(monthGaps([...june(29)], [...june(29), zero], "2026-12-16", "2026-06")).toEqual(["2026-06-30"]);
+    expect(monthGaps([...june(29), { ...zero }], [zero], "2026-12-16", "2026-06")).toEqual(["2026-06-30"]);
+    expect(monthGaps(june(30), [zero], "2026-12-16", "2026-06")).toEqual([]);
   });
-  it("an empty Deye month while D1 has days is a gap", () => {
-    expect(monthGaps([], [row("2026-06-29", 49)], "2026-12-16")).toEqual(["(empty month)"]);
-    expect(monthGaps([], [], "2026-12-16")).toEqual([]);
+  it("the month's last day absent from Deye is a gap whether D1 lacks it or holds a stale 30.1", () => {
+    expect(monthGaps(june(29), june(29), "2026-12-16", "2026-06")).toEqual(["2026-06-30"]);
+    expect(monthGaps(june(29), [row("2026-06-30", 30.1)], "2026-12-16", "2026-06")).toEqual(["2026-06-30"]);
+  });
+  it("the span starts at the first known day (install 3 Jun), so earlier days are not gaps", () => {
+    const fromJun3 = june(30).slice(2);
+    expect(monthGaps(fromJun3, fromJun3, "2026-12-16", "2026-06")).toEqual([]);
+  });
+  it("stops before today for the current month", () => {
+    expect(monthGaps([row("2026-12-01", 40)], [], "2026-12-03", "2026-12")).toEqual(["2026-12-02"]);
+  });
+  it("an empty Deye month while D1 has days: every day of the span is a gap", () => {
+    expect(monthGaps([], [row("2026-06-29", 49)], "2026-12-16", "2026-06")).toEqual(["2026-06-29", "2026-06-30"]);
+    expect(monthGaps([], [], "2026-12-16", "2026-06")).toEqual([]);
   });
 });
 
@@ -129,5 +141,14 @@ describe("checkLastMonth with gaps", () => {
     expect(await checkLastMonth(DB, at("2026-07-07T23:00:00+07:00"), fix)).toBe("ok, 1 gap(s)");
     expect(await checkLastMonth(DB, at("2026-07-08T09:30:00+07:00"), fix)).toBe("ok, 1 gap(s) (closed)");
     expect(await checkLastMonth(DB, at("2026-07-20T09:30:00+07:00"), fix)).toBe("done");
+  });
+  it("a Deye failure on day 8 closes the month too (no retry on 8 Jul 10:10 or 9 Jul)", async () => {
+    const { DB } = mk();
+    let calls = 0;
+    const fix = async () => { calls++; throw new Error("deye down"); };
+    expect(await checkLastMonth(DB, at("2026-07-08T09:10:00+07:00"), fix)).toBe("failed (closed)");
+    expect(await checkLastMonth(DB, at("2026-07-08T10:10:00+07:00"), fix)).toBe("done");
+    expect(await checkLastMonth(DB, at("2026-07-09T09:10:00+07:00"), fix)).toBe("done");
+    expect(calls).toBe(1);
   });
 });

@@ -1458,7 +1458,7 @@ async function refreshMonthTotals(env: Env, ym: string, write: boolean) {
   const d1 = results as unknown as DayTotals[];
   const today = bkkDay();
   const rows = monthDiff(deye, d1, today);
-  const gaps = monthGaps(deye, d1, today);
+  const gaps = monthGaps(deye, d1, today, ym);
   const before = new Map(d1.map((r) => [r.day, r]));
   const changes = rows.map((r) => ({ day: r.day, before: before.get(r.day) || null, after: r }));
   if (write && rows.length) {
