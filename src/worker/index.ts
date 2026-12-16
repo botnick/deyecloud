@@ -3,7 +3,7 @@
 // binding (configured by @cloudflare/vite-plugin).
 import { rememberGap, retryGap } from "./gaps";
 import { settleYesterday } from "./settle";
-import { checkLastMonth, monthDiff, type DayTotals } from "./monthCheck";
+import { checkLastMonth, monthDiff, monthGaps, parseMonth, type DayTotals } from "./monthCheck";
 import { Hono } from "hono";
 import { getLatest, getHistory, listStations, getStationMeta, dayRange, listDevices, deviceLatest, deviceMeasurePoints, loginStatus, getStationId, dayItem, isAuthHold, isAuthEnvelope, stationAlerts, type DeyeAlert, bkkDay, DeyeNonJsonError, type Env } from "./deye";
 import { sunInfo } from "./sun";
@@ -295,7 +295,7 @@ async function pollAndStore(env: Env) {
     await settleYesterday(env.DB, ts, async (d) => !!(await backfillRange(env, d, d, SELF_HEAL_MAX_DAYS)).detail?.[0]?.totals)
       .catch((e) => console.error("settle yesterday failed", e));
     // Once a month: last month's stored day totals against Deye's month list.
-    await checkLastMonth(env.DB, ts, async (ym) => (await refreshMonthTotals(env, ym, true)).changes.length)
+    await checkLastMonth(env.DB, ts, async (ym) => { const r = await refreshMonthTotals(env, ym, true); return { wrote: r.changes.length, gaps: r.gaps.length }; })
       .catch((e) => console.error("month check failed", e));
   }
 
@@ -1452,14 +1452,13 @@ async function refreshMonthTotals(env: Env, ym: string, write: boolean) {
   const res = await getHistory(env, 2, `${ym}-01`, `${ym}-${p2(last)}`);
   const err = deyeFailed(res);
   if (err) throw new Error(`deye: ${err}`);
-  const deye: DayTotals[] = (res.stationDataItems || []).filter((x: any) => x && x.year != null).map((x: any) => ({
-    day: `${x.year}-${p2(x.month)}-${p2(x.day)}`, gen: x.generationValue ?? 0, use: x.consumptionValue ?? 0,
-    buy: x.purchaseValue ?? 0, sell: x.gridValue ?? 0, charge: x.chargeValue ?? 0, discharge: x.dischargeValue ?? 0,
-  })).filter((x: DayTotals) => x.day.startsWith(ym));
+  const deye = parseMonth(res, ym);
   const { results } = await env.DB.prepare("SELECT day,gen,use,buy,sell,charge,discharge FROM daily WHERE day >= ? AND day <= ?")
     .bind(`${ym}-01`, `${ym}-${p2(last)}`).all();
   const d1 = results as unknown as DayTotals[];
-  const rows = monthDiff(deye, d1, bkkDay());
+  const today = bkkDay();
+  const rows = monthDiff(deye, d1, today);
+  const gaps = monthGaps(deye, d1, today);
   const before = new Map(d1.map((r) => [r.day, r]));
   const changes = rows.map((r) => ({ day: r.day, before: before.get(r.day) || null, after: r }));
   if (write && rows.length) {
@@ -1473,7 +1472,7 @@ async function refreshMonthTotals(env: Env, ym: string, write: boolean) {
       env.DB.prepare("DELETE FROM meta WHERE k='totals_cache'"),
     ]);
   }
-  return { ym, deyeDays: deye.length, changes };
+  return { ym, deyeDays: deye.length, changes, gaps };
 }
 
 // Operator: compare a month's stored day totals with Deye and fix the differing days.

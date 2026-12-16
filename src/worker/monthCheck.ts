@@ -8,7 +8,7 @@
 type DB = { prepare(sql: string): any };
 export type DayTotals = { day: string; gen: number; use: number; buy: number; sell: number; charge: number; discharge: number };
 export type MonthCheckState = { ym: string; at: number; done: boolean };
-export const MONTH_CHECK_FROM_DAY = 2, MONTH_CHECK_HOUR = 9, MONTH_CHECK_RETRY_S = 3600;
+export const MONTH_CHECK_FROM_DAY = 2, MONTH_CHECK_UNTIL_DAY = 8, MONTH_CHECK_HOUR = 9, MONTH_CHECK_RETRY_S = 3600;
 const FIELDS = ["gen", "use", "buy", "sell", "charge", "discharge"] as const;
 const TOL = 0.05; // Deye reports 0.1 kWh steps; anything under half a step is the same figure
 
@@ -19,22 +19,60 @@ export function prevMonth(now: number): string {
   return m === 0 ? `${y - 1}-12` : `${y}-${String(m).padStart(2, "0")}`;
 }
 
+// Deye's month answer, read strictly: an explicit success with an items array, every item a real
+// calendar date inside `ym` carrying all six figures as finite numbers. An item missing a figure is
+// left out (never written as 0 over a stored value); two items for one day, a date outside the
+// month or an unreadable envelope make the whole answer unusable (throws).
+export function parseMonth(res: any, ym: string): DayTotals[] {
+  if (!res || res.success !== true || !Array.isArray(res.stationDataItems)) throw new Error("deye month answer not understood");
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const keys = { gen: "generationValue", use: "consumptionValue", buy: "purchaseValue", sell: "gridValue", charge: "chargeValue", discharge: "dischargeValue" } as const;
+  const out: DayTotals[] = [], seen = new Set<string>();
+  for (const x of res.stationDataItems) {
+    const { year, month, day } = x || {};
+    if (![year, month, day].every((v) => Number.isInteger(v) && v > 0)) throw new Error("deye item without a full date");
+    const d = `${String(year).padStart(4, "0")}-${p2(month)}-${p2(day)}`;
+    const real = new Date(Date.UTC(year, month - 1, day));
+    if (real.getUTCMonth() !== month - 1 || real.getUTCDate() !== day || !d.startsWith(ym + "-")) throw new Error(`deye item ${d} is not a day of ${ym}`);
+    if (seen.has(d)) throw new Error(`deye returned ${d} twice`);
+    seen.add(d);
+    const v = FIELDS.map((f) => x[keys[f]]);
+    if (!v.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)) continue; // incomplete item: leave the stored row alone
+    const [gen, use, buy, sell, charge, discharge] = v as number[];
+    out.push({ day: d, gen, use, buy, sell, charge, discharge });
+  }
+  return out;
+}
+
+const nonZero = (r: DayTotals) => FIELDS.some((f) => Number(r[f]) > 0);
+
 // Rows to write: Deye items for days before `today` with any non-zero figure whose D1 row is
 // missing or differs on any field by more than TOL.
 export function monthDiff(deye: DayTotals[], d1: DayTotals[], today: string): DayTotals[] {
   const have = new Map(d1.map((r) => [r.day, r]));
   return deye.filter((x) => {
     if (!(x.day < today)) return false;
-    if (!FIELDS.some((f) => Number(x[f]) > 0)) return false;
+    if (!nonZero(x)) return false;
     const r = have.get(x.day);
     return !r || FIELDS.some((f) => Math.abs((Number(r[f]) || 0) - (Number(x[f]) || 0)) > TOL);
   });
 }
 
-// fix(ym) reads Deye's month, writes the differing days and returns how many it wrote; it throws
-// when Deye can't be read (then retried hourly). Runs once per month, from day 2 after 09:00 BKK
-// (after the 08:00 settle of the month's last day).
-export async function checkLastMonth(db: DB, now: number, fix: (ym: string) => Promise<number>) {
+// Days still unresolved after the check: stored all-zero rows Deye gives no real figures for (yet).
+// An empty Deye month while D1 has days for it counts as one gap.
+export function monthGaps(deye: DayTotals[], d1: DayTotals[], today: string): string[] {
+  const real = new Set(deye.filter(nonZero).map((x) => x.day));
+  const gaps = d1.filter((r) => r.day < today && !nonZero(r) && !real.has(r.day)).map((r) => r.day);
+  if (!deye.length && d1.some((r) => r.day < today)) gaps.push("(empty month)");
+  return gaps;
+}
+
+// fix(ym) reads Deye's month, writes the differing days and returns how many it wrote plus the
+// days still unresolved; it throws when Deye can't be read. Runs from day 2 after 09:00 BKK (after
+// the 08:00 settle of the month's last day); a failed or incomplete check is retried hourly until
+// MONTH_CHECK_UNTIL_DAY (Deye can publish a month-end day late; a genuine zero day must not retry
+// all month), then the month is closed.
+export async function checkLastMonth(db: DB, now: number, fix: (ym: string) => Promise<{ wrote: number; gaps: number }>) {
   const d = bkk(now);
   if (d.getUTCDate() < MONTH_CHECK_FROM_DAY || d.getUTCHours() < MONTH_CHECK_HOUR) return "early";
   const ym = prevMonth(now);
@@ -42,9 +80,13 @@ export async function checkLastMonth(db: DB, now: number, fix: (ym: string) => P
   let s: MonthCheckState | null = null;
   if (r) { try { s = JSON.parse(r.v); } catch {} }
   if (s && s.ym === ym && (s.done || now - s.at < MONTH_CHECK_RETRY_S)) return s.done ? "done" : "wait";
-  let done: boolean, wrote = 0;
-  try { wrote = await fix(ym); done = true; } catch { done = false; }
+  let res: { wrote: number; gaps: number } | null;
+  try { res = await fix(ym); } catch { res = null; }
+  const last = d.getUTCDate() >= MONTH_CHECK_UNTIL_DAY;
+  const done = !!res && (res.gaps === 0 || last);
   await db.prepare("INSERT INTO meta (k,v) VALUES ('month_check',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
     .bind(JSON.stringify({ ym, at: now, done } satisfies MonthCheckState)).run();
-  return done ? (wrote ? `fixed ${wrote}` : "ok") : "failed";
+  if (!res) return last ? "failed (closed)" : "failed";
+  const tag = res.wrote ? `fixed ${res.wrote}` : "ok";
+  return res.gaps ? `${tag}, ${res.gaps} gap(s)${done ? " (closed)" : ""}` : tag;
 }
