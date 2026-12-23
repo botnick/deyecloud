@@ -364,20 +364,12 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
     { gen: 0, use: 0, buy: 0, sell: 0 }
   );
   const unit = range === "month" ? "วัน" : "เดือน";
-  const n = points.length || 1;
   const selfSuff = s.use > 0 ? clamp100(((s.use - s.buy) / s.use) * 100) : 0;
   const selfCons = s.gen > 0 ? clamp100(((s.gen - s.sell) / s.gen) * 100) : 0;
   const saved = savingsOf(s, st);
   const co2 = Math.max(0, (s.use - s.buy)) * st.co2Factor; // ไฟที่ไม่ต้องดึงจากระบบ = CO₂ ที่ลดได้
 
-  let best = points[0], worst = points.find((p) => (p.gen || 0) > 0) || points[0];
-  for (const p of points) {
-    if ((p.gen || 0) > (best.gen || 0)) best = p;
-    if ((p.gen || 0) > 0 && (p.gen || 0) < (worst.gen || 0)) worst = p;
-  }
   const lbl = (p: any) => range === "month" ? `วันที่ ${Number(String(p.day || "").slice(8)) || "-"}` : monthTh(p.month || "");
-  const posDays = points.filter((p) => (p.gen || 0) >= (p.use || 0)).length;
-  const noBuyDays = points.filter((p) => (p.buy || 0) < 0.5).length;
 
   // ช่วงนี้คือช่วงปัจจุบันที่ยังไม่จบหรือไม่ (ไว้คาดการณ์ทั้งช่วง)
   // Bangkok "today" — plain toISOString (UTC) would call the wrong month/year
@@ -387,9 +379,22 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
   const isCurrent = range === "month"
     ? String(last.day || "").slice(0, 7) === todayBkk.slice(0, 7)
     : String(last.month || "").slice(0, 4) === todayBkk.slice(0, 4);
+  // Averages, best/worst, day counts and the projection look at WHOLE units only: today (and the
+  // running month) is still filling up, and a month with missing days is not a month's worth.
+  // Counting them made today "the cloudiest day" every morning. The period sums keep everything.
+  const whole = points.filter((p) => {
+    if (range === "month") return String(p.day || "") < todayBkk;
+    const ym = String(p.month || "");
+    if (ym >= todayBkk.slice(0, 7)) return false;
+    return p.days == null || Number(p.days) >= new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), 0)).getUTCDate();
+  });
+  const n = whole.length;
+  const wholeGen = whole.reduce((a, p) => a + (p.gen || 0), 0), wholeUse = whole.reduce((a, p) => a + (p.use || 0), 0);
+  const producing = whole.filter((p) => (p.gen || 0) > 0);
+  const posDays = whole.filter((p) => (p.gen || 0) >= (p.use || 0)).length;
+  const noBuyDays = whole.filter((p) => (p.buy || 0) < 0.5).length;
   // "เดือนนี้" only while it is this month — a past month reads "ทั้งเดือน".
   const span = range === "month" ? (isCurrent ? "เดือนนี้" : "ทั้งเดือน") : (isCurrent ? "ปีนี้" : "ทั้งปี");
-  const whole = range === "month" ? "ทั้งเดือน" : "ทั้งปี";
   // big kWh sums read better without a decimal (1,077 not 1076.6)
   const kwh = (n: number) => (n >= 100 ? b(n) : u(n));
 
@@ -398,14 +403,17 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
     detail: `${span}ผลิต ${kwh(s.gen)} หน่วย · ใช้ ${kwh(s.use)} หน่วย · ไม่ต้องซื้อ ${selfSuff}% ของที่ใช้`,
   });
 
-  // คาดการณ์ทั้งช่วง (เฉพาะช่วงปัจจุบันที่ยังไม่จบ) — the money projection sits on
-  // the savings card above, so this one is about energy only.
-  if (isCurrent && n >= 2) {
-    const total = range === "month" ? new Date(Date.UTC(Number(todayBkk.slice(0, 4)), Number(todayBkk.slice(5, 7)), 0)).getUTCDate() : 12;
-    if (n < total) {
+  // Month in progress: whole days so far + their average for today and the days left. The money
+  // projection sits on the savings card above, so this one is about energy only (same 3-day
+  // minimum). The YEAR projection lives in YearInsights (season.projectYear), which knows the
+  // season and when the system started; average × 12 here contradicted it on the same page.
+  if (range === "month" && isCurrent && n >= 3) {
+    const total = new Date(Date.UTC(Number(todayBkk.slice(0, 4)), Number(todayBkk.slice(5, 7)), 0)).getUTCDate();
+    const td = Number(todayBkk.slice(8, 10));
+    if (td < total) {
       out.push({
-        tone: "info", title: `คาดผลิต${whole} ~${kwh((s.gen / n) * total)} หน่วย`,
-        detail: `ผ่านไป ${n} จาก ${total} ${unit} · ขึ้นกับอากาศจริง`,
+        tone: "info", title: `คาดผลิตทั้งเดือน ~${kwh(wholeGen + (wholeGen / n) * (total - td + 1))} หน่วย`,
+        detail: `คิดจาก ${n} วันที่ผ่านมา ไม่รวมวันนี้ · ขึ้นกับอากาศจริง`,
       });
     }
   }
@@ -416,16 +424,20 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
     detail: `จ่ายจริง ~${b(s.buy * st.rate)} บาท · ${saved < 0 ? `ค่าไฟเพิ่มสุทธิ ~${b(-saved)} บาท (ซื้อมากกว่าที่ใช้)` : `ประหยัด ~${b(saved)} บาท`}`,
     sub: [`${rateNote(st)} · ลดการปล่อย CO₂ ~${b(co2)} กก.`],
   });
-  out.push({
-    tone: "info", title: `เฉลี่ย${unit}ละ ผลิต ${u(s.gen / n)} · ใช้ ${u(s.use / n)} หน่วย`,
-    detail: `จาก ${n} ${unit}ที่มีข้อมูล`,
-    sub: cap ? [`ผลิตต่อขนาดระบบ ~${(s.gen / n / cap).toFixed(2)} หน่วยต่อกิโลวัตต์ ในแต่ละ${unit}`] : undefined,
+  if (n) out.push({
+    tone: "info", title: `เฉลี่ย${unit}ละ ผลิต ${u(wholeGen / n)} · ใช้ ${u(wholeUse / n)} หน่วย`,
+    detail: `จาก ${n} ${range === "month" ? "วันที่มีข้อมูล" : "เดือนที่ข้อมูลครบ"}${isCurrent ? ` ไม่รวม${range === "month" ? "วันนี้" : "เดือนนี้"}` : ""}`,
+    sub: cap ? [`ผลิตต่อขนาดระบบ ~${(wholeGen / n / cap).toFixed(2)} หน่วยต่อกิโลวัตต์ ในแต่ละ${unit}`] : undefined,
   });
-  out.push({
-    tone: "ok", title: range === "month" ? `วันแดดจัดที่สุด: ${lbl(best)}` : `เดือนที่ผลิตดีที่สุด: ${lbl(best)}`,
-    detail: `ผลิตได้ ${u(best.gen || 0)} หน่วย`,
-    sub: [`${range === "month" ? "วันเมฆหนาที่สุด" : "เดือนที่ผลิตน้อยสุด"}: ${lbl(worst)} (${u(worst.gen || 0)} หน่วย)`, `ผลิตได้มากกว่าที่ใช้ ${posDays} จาก ${n} ${unit}`],
-  });
+  // One unit alone would be both the best and the worst.
+  if (producing.length >= 2) {
+    const best = producing.reduce((a, p) => (p.gen > a.gen ? p : a)), worst = producing.reduce((a, p) => (p.gen < a.gen ? p : a));
+    out.push({
+      tone: "ok", title: range === "month" ? `วันแดดจัดที่สุด: ${lbl(best)}` : `เดือนที่ผลิตดีที่สุด: ${lbl(best)}`,
+      detail: `ผลิตได้ ${u(best.gen || 0)} หน่วย`,
+      sub: [`${range === "month" ? "วันเมฆหนาที่สุด" : "เดือนที่ผลิตน้อยสุด"}: ${lbl(worst)} (${u(worst.gen || 0)} หน่วย)`, `ผลิตได้มากกว่าที่ใช้ ${posDays} จาก ${n} ${unit}`],
+    });
+  }
   if (s.sell > 0.5) {
     out.push({ tone: "info", title: `ไฟย้อน ${u(s.sell)} หน่วย`, detail: `ใช้ไฟแดดที่ผลิตเองทันที ${selfCons}% · ที่เหลือเป็นไฟย้อน` });
   } else {
