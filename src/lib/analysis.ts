@@ -356,6 +356,18 @@ function dayVerdict(m: {
   return parts.join(" · ") || "ข้อมูลวันนี้ยังไม่พอสำหรับวิเคราะห์เชิงลึก";
 }
 
+// Averages, best/worst, day counts and projections look at WHOLE units only: today (and the
+// running month) is still filling up, and a month with missing days is not a month's worth.
+// Counting them made today "the cloudiest day" every morning. Period sums keep every row.
+export function wholeUnits(range: "month" | "year", points: any[], today = bkkToday()): any[] {
+  return points.filter((p) => {
+    if (range === "month") return String(p.day || "") < today;
+    const ym = String(p.month || "");
+    if (ym >= today.slice(0, 7)) return false;
+    return p.days == null || Number(p.days) >= new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), 0)).getUTCDate();
+  });
+}
+
 // ---------- รายเดือน/ปี: รวมยอดพลังงานจริงจาก Deye + คาดการณ์ + CO₂ ----------
 function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Settings): Insight[] {
   const out: Insight[] = [];
@@ -379,18 +391,12 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
   const isCurrent = range === "month"
     ? String(last.day || "").slice(0, 7) === todayBkk.slice(0, 7)
     : String(last.month || "").slice(0, 4) === todayBkk.slice(0, 4);
-  // Averages, best/worst, day counts and the projection look at WHOLE units only: today (and the
-  // running month) is still filling up, and a month with missing days is not a month's worth.
-  // Counting them made today "the cloudiest day" every morning. The period sums keep everything.
-  const whole = points.filter((p) => {
-    if (range === "month") return String(p.day || "") < todayBkk;
-    const ym = String(p.month || "");
-    if (ym >= todayBkk.slice(0, 7)) return false;
-    return p.days == null || Number(p.days) >= new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), 0)).getUTCDate();
-  });
+  const whole = wholeUnits(range, points, todayBkk);
   const n = whole.length;
   const wholeGen = whole.reduce((a, p) => a + (p.gen || 0), 0), wholeUse = whole.reduce((a, p) => a + (p.use || 0), 0);
-  const producing = whole.filter((p) => (p.gen || 0) > 0);
+  // A zero month with every day on record is a verified zero and ranks (same rule as season.ts);
+  // a zero without a day count, or a zero day, may just be missing data and does not.
+  const ranked = whole.filter((p) => (p.gen || 0) > 0 || (range === "year" && p.days != null));
   const posDays = whole.filter((p) => (p.gen || 0) >= (p.use || 0)).length;
   const noBuyDays = whole.filter((p) => (p.buy || 0) < 0.5).length;
   // "เดือนนี้" only while it is this month — a past month reads "ทั้งเดือน".
@@ -403,7 +409,8 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
     detail: `${span}ผลิต ${kwh(s.gen)} หน่วย · ใช้ ${kwh(s.use)} หน่วย · ไม่ต้องซื้อ ${selfSuff}% ของที่ใช้`,
   });
 
-  // Month in progress: whole days so far + their average for today and the days left. The money
+  // Month in progress: whole days so far + today (its own figure once that passes the average, so
+  // the projection never falls below what is already made) + the average for the days after. The money
   // projection sits on the savings card above, so this one is about energy only (same 3-day
   // minimum). The YEAR projection lives in YearInsights (season.projectYear), which knows the
   // season and when the system started; average × 12 here contradicted it on the same page.
@@ -411,8 +418,10 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
     const total = new Date(Date.UTC(Number(todayBkk.slice(0, 4)), Number(todayBkk.slice(5, 7)), 0)).getUTCDate();
     const td = Number(todayBkk.slice(8, 10));
     if (td < total) {
+      const avg = wholeGen / n;
+      const todayGen = Number(points.find((p) => String(p.day || "") === todayBkk)?.gen) || 0;
       out.push({
-        tone: "info", title: `คาดผลิตทั้งเดือน ~${kwh(wholeGen + (wholeGen / n) * (total - td + 1))} หน่วย`,
+        tone: "info", title: `คาดผลิตทั้งเดือน ~${kwh(wholeGen + Math.max(avg, todayGen) + avg * (total - td))} หน่วย`,
         detail: `คิดจาก ${n} วันที่ผ่านมา ไม่รวมวันนี้ · ขึ้นกับอากาศจริง`,
       });
     }
@@ -430,8 +439,9 @@ function analyzeSpan(range: "month" | "year", points: any[], cap: number, st: Se
     sub: cap ? [`ผลิตต่อขนาดระบบ ~${(wholeGen / n / cap).toFixed(2)} หน่วยต่อกิโลวัตต์ ในแต่ละ${unit}`] : undefined,
   });
   // One unit alone would be both the best and the worst.
-  if (producing.length >= 2) {
-    const best = producing.reduce((a, p) => (p.gen > a.gen ? p : a)), worst = producing.reduce((a, p) => (p.gen < a.gen ? p : a));
+  if (ranked.length >= 2) {
+    const g = (p: any) => Number(p.gen) || 0;
+    const best = ranked.reduce((a, p) => (g(p) > g(a) ? p : a)), worst = ranked.reduce((a, p) => (g(p) < g(a) ? p : a));
     out.push({
       tone: "ok", title: range === "month" ? `วันแดดจัดที่สุด: ${lbl(best)}` : `เดือนที่ผลิตดีที่สุด: ${lbl(best)}`,
       detail: `ผลิตได้ ${u(best.gen || 0)} หน่วย`,

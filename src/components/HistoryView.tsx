@@ -12,7 +12,7 @@ import { InfoTip } from "./InfoTip";
 import { PowerProfile } from "./PowerProfile";
 import { LifetimeView } from "./LifetimeView";
 import { InsightList } from "./InsightList";
-import { analyzeHistory } from "../lib/analysis";
+import { analyzeHistory, wholeUnits } from "../lib/analysis";
 import { bkkToday } from "../lib/format";
 import { YearInsights } from "./YearInsights";
 
@@ -339,20 +339,25 @@ export function HistoryView({ active, stationId, isPrimary = true, capacity }: {
     const labFn = range === "month" ? (p: any) => "วันที่ " + String(p.day || "").slice(8) : (p: any) => "เดือน " + String(p.month || "").slice(5);
     const labels = points.map((p) => range === "month" ? String(p.day || "").slice(8) : String(p.month || "").slice(5));
     const col = (k: string) => points!.map((p) => Number(p[k]) || 0);
-    const n = points.length || 1;
-    const avg = (k: string) => sum(k) / n;
+    // whole days / months only, like the insight text below; nothing to average on day 1
+    const whole = wholeUnits(range === "month" ? "month" : "year", points);
+    const avg = (k: string) => whole.length ? <>เฉลี่ย{per}ละ <b>{fmt(whole.reduce((a, p) => a + (Number(p[k]) || 0), 0) / whole.length)} หน่วย</b></> : null;
+    const cap = (k: string, best: { v: number; label: string } | null) => {
+      const a = avg(k);
+      return a || best ? <>{a}{a && best ? " · " : ""}{best ? `สูงสุด ${best.label} (${fmt(best.v)})` : ""}</> : undefined;
+    };
     const bGen = bestRow("gen", labFn), bUse = bestRow("use", labFn);
     return (
       <>
         <MetricSection icon={<IconSun className="w-5 h-5" />} title="การผลิต" accent="var(--color-pv)" soft="var(--color-pv-soft)"
           value={fmt(sum("gen"))} unit="หน่วย"
-          caption={<>เฉลี่ย{per}ละ <b>{fmt(avg("gen"))} หน่วย</b>{bGen ? ` · สูงสุด ${bGen.label} (${fmt(bGen.v)})` : ""}</>}>
+          caption={cap("gen", bGen)}>
           <BarChart labels={labels} series={[{ color: "var(--color-pv)", data: col("gen") }]} />
         </MetricSection>
 
         <MetricSection icon={<IconHouse className="w-5 h-5" />} title="การใช้ไฟ" accent="var(--color-use)" soft="var(--color-use-soft)"
           value={fmt(sum("use"))} unit="หน่วย"
-          caption={<>เฉลี่ย{per}ละ <b>{fmt(avg("use"))} หน่วย</b>{bUse ? ` · สูงสุด ${bUse.label} (${fmt(bUse.v)})` : ""}</>}>
+          caption={cap("use", bUse)}>
           <BarChart labels={labels} series={[{ color: "var(--color-use)", data: col("use") }]} />
         </MetricSection>
 

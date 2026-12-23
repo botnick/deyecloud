@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { analyzeHistory } from "../analysis";
+import { analyzeHistory, wholeUnits } from "../analysis";
 
 const at = (iso: string) => vi.setSystemTime(new Date(iso));
 const day = (d: string, gen: number, use = 50, buy = 10) => ({ day: d, gen, use, buy, sell: 0 });
@@ -29,6 +29,26 @@ describe("month/year insights count whole days and months only", () => {
     expect(find(analyzeHistory("month", dec.slice(0, 3), 9), "คาดผลิต")).toBeUndefined();
     at("2026-12-31T02:00:00Z");
     expect(find(analyzeHistory("month", [...dec.slice(0, 3), day("2026-12-31", 5)], 9), "คาดผลิต")).toBeUndefined();
+  });
+
+  it("a sunny penultimate day: the projection is never below what is already made", () => {
+    at("2026-12-30T16:30:00Z"); // 23:30 BKK
+    const rows = Array.from({ length: 29 }, (_, i) => day(`2026-12-${String(i + 1).padStart(2, "0")}`, 15));
+    const r = analyzeHistory("month", [...rows, day("2026-12-30", 50)], 9);
+    expect(find(r, "คาดผลิตทั้งเดือน")!.title).toContain("~500 "); // 435 + 50 today + 15 for the 31st
+  });
+
+  it("a verified zero month is the lowest; an uncounted or partial zero is not", () => {
+    at("2026-12-04T02:00:00Z");
+    const low = (aug: ReturnType<typeof mon>) => find(analyzeHistory("year", [mon("2026-07", 1027.8, 31), aug, mon("2026-09", 1100, 30)], 9), "เดือนที่ผลิตดีที่สุด")!.sub![0];
+    expect(low(mon("2026-08", 0, 31))).toContain("(0.0 หน่วย)");
+    expect(low(mon("2026-08", 0))).toContain("1027.8");
+    expect(low(mon("2026-08", 0, 0))).toContain("1027.8");
+  });
+
+  it("wholeUnits (shared with the chart captions) drops today and the running month", () => {
+    expect(wholeUnits("month", dec, "2026-12-04").map((p) => p.gen)).toEqual([40, 30, 50]);
+    expect(wholeUnits("year", [mon("2026-11", 1, 30), mon("2026-10", 1, 29), mon("2026-12", 1, 4)], "2026-12-04").map((p) => p.month)).toEqual(["2026-11"]);
   });
 
   it("day 1 of a month: only the running figures, nothing averaged over zero days", () => {
